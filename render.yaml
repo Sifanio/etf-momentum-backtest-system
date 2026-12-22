@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: sifanio-etf-momentum
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: ETF_ACCESS_PASSWORD
+        sync: false
+      - key: ZHIPU_API_KEY
+        sync: false

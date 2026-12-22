@@ -1,0 +1,14 @@
+server:
+  port: ${PORT:8080}
+  address: 0.0.0.0
+
+spring:
+  datasource:
+    url: jdbc:h2:file:./data/db/etfdb
+  sql:
+    init:
+      data-locations: classpath:demo-hosted.sql
+
+app:
+  ai:
+    api-key: ${ZHIPU_API_KEY:}

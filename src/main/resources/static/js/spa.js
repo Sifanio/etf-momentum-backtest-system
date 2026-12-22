@@ -4,6 +4,8 @@
 /* ================= 工具 ================= */
 async function api(url, opts) {
   const init = Object.assign({ headers: { "Content-Type": "application/json" } }, opts || {});
+  init.headers = new Headers(init.headers);
+  if (init.method && init.method.toUpperCase() !== "GET") init.headers.set("X-ETF-Request", "1");
   const res = await fetch(url, init);
   let body = null;
   try { body = await res.json(); } catch (e) { /* 非 JSON */ }
@@ -324,7 +326,9 @@ const DataPage = {
       const fd = new FormData();
       fd.append("file", file);
       try {
-        const res = await fetch("/api/data/import-csv", { method: "POST", body: fd });
+        const res = await fetch("/api/data/import-csv", {
+          method: "POST", headers: { "X-ETF-Request": "1" }, body: fd
+        });
         const body = await res.json();
         if (!res.ok) throw new Error(body.message || "导入失败");
         this.log(body.message, true);
