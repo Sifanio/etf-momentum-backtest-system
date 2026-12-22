@@ -235,7 +235,7 @@ public class BacktestServiceImpl implements BacktestService {
         res.put("runId", runId);
         res.put("status", "SUCCESS");
         res.put("message", run.getMessage());
-        res.put("resultUrl", "result.html?run_id=" + runId);
+        res.put("resultUrl", "/#/result?run_id=" + runId);
         return res;
     }
 
@@ -307,7 +307,7 @@ public class BacktestServiceImpl implements BacktestService {
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("runId", runId);
         res.put("status", "SUCCESS");
-        res.put("resultUrl", "result.html?run_id=" + runId);
+        res.put("resultUrl", "/#/result?run_id=" + runId);
         res.put("checks", buildChecks(result, bars));
         res.put("message", "样本复算完成,详见对照表");
         return res;

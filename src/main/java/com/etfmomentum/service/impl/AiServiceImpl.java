@@ -293,7 +293,7 @@ public class AiServiceImpl implements AiService {
     private JsonNode callZhipu(Map<String, Object> body) {
         String key = resolveKey();
         if (key.isEmpty()) {
-            throw new BadRequestException("AI 功能未配置密钥:请在项目 config/zhipu-key.txt 写入智谱 API Key 后重启(详见 README)");
+            throw new BadRequestException("AI 功能未配置密钥:请设置服务端环境变量 ZHIPU_API_KEY 后重启");
         }
         try {
             HttpRequest req = HttpRequest.newBuilder(URI.create(API_URL))
