@@ -1,10 +1,16 @@
 package com.etfmomentum.controller;
 
 import com.etfmomentum.service.AiService;
+import com.etfmomentum.web.HostedRequestFilter;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.bind.annotation.SessionAttribute;
 
 import java.util.List;
 import java.util.Map;
@@ -14,24 +20,35 @@ import java.util.Map;
 public class AiChatController {
 
     private final AiService aiService;
+    private final ObjectProvider<HostedRequestFilter> hostedFilter;
 
-    public AiChatController(AiService aiService) {
+    public AiChatController(AiService aiService, ObjectProvider<HostedRequestFilter> hostedFilter) {
         this.aiService = aiService;
+        this.hostedFilter = hostedFilter;
     }
 
     @GetMapping("/api/ai/configured")
-    public Map<String, Object> configured() {
-        return Map.of("configured", aiService.configured());
+    public Map<String, Object> configured(
+            @RequestAttribute(name = HostedRequestFilter.PUBLIC_AI, required = false) Boolean publicAi,
+            @SessionAttribute(name = HostedRequestFilter.OWNER_SESSION, required = false) Boolean ownerUnlocked) {
+        return Map.of("configured", aiService.configured(), "publicAi", Boolean.TRUE.equals(publicAi),
+                "ownerUnlocked", Boolean.TRUE.equals(ownerUnlocked));
     }
 
     @PostMapping("/api/ai/chat")
-    public Map<String, Object> chat(@RequestBody ChatRequest req) {
-        if (req.toolResults != null && !req.toolResults.isEmpty()) {
-            return aiService.chatWithToolResults(req.question, req.context, req.history,
-                    req.toolCalls, req.toolResults);
+    public ResponseEntity<Map<String, Object>> chat(@RequestBody ChatRequest req,
+            @SessionAttribute(name = HostedRequestFilter.OWNER_SESSION, required = false) Boolean ownerUnlocked) {
+        HostedRequestFilter hosted = hostedFilter.getIfAvailable();
+        if (hosted != null && !Boolean.TRUE.equals(ownerUnlocked) && !hosted.allowVisitorCall()) {
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                    .body(Map.of("message", "访客 AI 共享额度已用完，请稍后再试。"));
         }
-        return aiService.chat(req.question, req.context, req.history,
-                req.tools == null ? Boolean.TRUE : req.tools);
+        if (req.toolResults != null && !req.toolResults.isEmpty()) {
+            return ResponseEntity.ok(aiService.chatWithToolResults(req.question, req.context, req.history,
+                    req.toolCalls, req.toolResults));
+        }
+        return ResponseEntity.ok(aiService.chat(req.question, req.context, req.history,
+                req.tools == null ? Boolean.TRUE : req.tools));
     }
 
     public static class ChatRequest {

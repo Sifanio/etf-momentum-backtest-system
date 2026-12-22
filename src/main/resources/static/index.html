@@ -69,6 +69,15 @@
       </button>
       <button type="button" title="收起" @click="ai.open = false"><v-icon name="close" :size="15"></v-icon></button>
     </div>
+    <details v-if="ai.publicAi && !ai.ownerUnlocked" class="ai-owner">
+      <summary>站长解锁</summary>
+      <form @submit.prevent="unlockAiOwner">
+        <input type="password" name="password" aria-label="站长密码" placeholder="站长密码"
+               autocomplete="current-password" required>
+        <button type="submit" :disabled="ai.unlocking">解锁</button>
+      </form>
+      <small v-if="ai.ownerError" role="alert">{{ ai.ownerError }}</small>
+    </details>
     <div class="ai-msgs" ref="aiMsgs" aria-live="polite">
       <div v-for="(m, i) in ai.msgs" :key="i" class="msg" :class="m.role" v-html="m.html"></div>
       <div v-if="ai.loading" class="msg ai"><span class="typing"><i></i><i></i><i></i></span></div>

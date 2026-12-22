@@ -1,6 +1,14 @@
 server:
   port: ${PORT:8080}
   address: 0.0.0.0
+  servlet:
+    session:
+      timeout: 8h
+      tracking-modes: cookie
+      cookie:
+        secure: true
+        http-only: true
+        same-site: strict
 
 spring:
   datasource:
@@ -12,3 +20,4 @@ spring:
 app:
   ai:
     api-key: ${ZHIPU_API_KEY:}
+    visitor-daily-limit: ${ETF_VISITOR_AI_DAILY_LIMIT:30}

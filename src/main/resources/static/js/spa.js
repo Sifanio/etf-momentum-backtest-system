@@ -1289,6 +1289,7 @@ const app = Vue.createApp({
       ready: false, navOpen: false,
       modal: MODAL,
       ai: { open: false, configured: true, loading: false, input: "", msgs: [],
+        publicAi: false, ownerUnlocked: false, unlocking: false, ownerError: "",
         permission: true, pos: null, dragging: false, dragOff: { x: 0, y: 0 }, pending: null }
     };
   },
@@ -1305,7 +1306,11 @@ const app = Vue.createApp({
     },
     currentView() { return ROUTES[this.route.name].view; },
     currentTitle() { return ROUTES[this.route.name].title; },
-    aiState() { return this.ai.configured ? (this.ai.permission ? "可操作" : "仅分析") : "未配置"; },
+    aiState() {
+      if (!this.ai.configured) return "未配置";
+      const mode = this.ai.permission ? "可操作" : "仅分析";
+      return this.ai.ownerUnlocked ? "站长 · " + mode : mode;
+    },
     viewKey() { return this.route.name + ":" + JSON.stringify(this.route.params); },
     panelStyle() {
       return this.ai.pos
@@ -1328,7 +1333,7 @@ const app = Vue.createApp({
   },
   mounted() {
     window.addEventListener("hashchange", () => { this.route = parseHash(); this.navOpen = false; });
-    api("/api/ai/configured").then(r => { this.ai.configured = !!r.configured; }).catch(() => {});
+    this.refreshAiStatus();
     if (parseHash().params.ai === "1") this.ai.open = true;   // #/overview?ai=1 直接打开面板(演示用)
     this.$nextTick(() => { this.ready = true; });   // 先挂载外壳,结果页才能把操作传送进顶栏
     document.addEventListener("click", e => {
@@ -1377,7 +1382,33 @@ const app = Vue.createApp({
     },
     openAi() {
       this.ai.open = true;
-      api("/api/ai/configured").then(r => { this.ai.configured = !!r.configured; }).catch(() => {});
+      this.refreshAiStatus();
+    },
+    async refreshAiStatus() {
+      try {
+        const status = await api("/api/ai/configured");
+        this.ai.configured = !!status.configured;
+        this.ai.publicAi = !!status.publicAi;
+        this.ai.ownerUnlocked = !!status.ownerUnlocked;
+      } catch (e) { /* 状态不可用时仍允许打开面板 */ }
+    },
+    async unlockAiOwner(event) {
+      if (this.ai.unlocking) return;
+      const form = event.currentTarget;
+      const password = new FormData(form).get("password");
+      form.reset();
+      this.ai.ownerError = "";
+      this.ai.unlocking = true;
+      try {
+        const result = await api("/api/ai/owner-session", {
+          method: "POST", headers: { Authorization: "Bearer " + password }
+        });
+        this.ai.ownerUnlocked = !!result.ownerUnlocked;
+      } catch (e) {
+        this.ai.ownerError = e.message;
+      } finally {
+        this.ai.unlocking = false;
+      }
     },
     /* ===== 拖动面板 ===== */
     aiDragStart(e) {
