@@ -24,9 +24,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.LocalDate;
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.DoubleSummaryStatistics;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -78,15 +75,18 @@ public class ReportServiceImpl implements ReportService {
         // 回撤区间定位(策略序列,含基线 1)
         List<EquityPoint> eq = equityMapper.selectByRunIdAndSeries(runId, "strategy");
         double peak = Double.NEGATIVE_INFINITY;
-        LocalDate peakDate = null, troughDate = null, startDownDate = null, recoverDate = null;
+        LocalDate peakDate = null, troughDate = null;
         double maxDd = 0, ddPeak = 0, ddTrough = 0;
         LocalDate curPeakDate = null;
-        for (EquityPoint e : eq) {
-            double nav = e.getNav() == null ? 1.0 : e.getNav();
+        int troughIndex = -1;
+        for (int i = 0; i < eq.size(); i++) {
+            EquityPoint e = eq.get(i);
+            if (e.getNav() == null) continue;
+            double nav = e.getNav();
             if (nav >= peak) {
                 peak = nav;
                 curPeakDate = e.getTradeDate();
-            } else {
+            } else if (peak > 0) {
                 double dd = nav / peak - 1;
                 if (dd < maxDd) {
                     maxDd = dd;
@@ -94,39 +94,39 @@ public class ReportServiceImpl implements ReportService {
                     troughDate = e.getTradeDate();
                     ddPeak = peak;
                     ddTrough = nav;
-                    startDownDate = startDownDate == null ? e.getTradeDate() : startDownDate;
-                }
-                if (recoverDate == null && maxDd < 0 && nav >= peak) {
-                    recoverDate = e.getTradeDate();
+                    troughIndex = i;
                 }
             }
         }
-        // 修复:回撤结束(净值重新回到峰值)的判定要在峰值更新处重置
+        // Record the first return to this drawdown's peak after its trough.
         LocalDate recovery = null;
-        double p2 = Double.NEGATIVE_INFINITY;
-        boolean inDd = false;
-        for (EquityPoint e : eq) {
-            double nav = e.getNav() == null ? 1.0 : e.getNav();
-            if (nav >= p2) {
-                if (inDd && maxDd < 0 && nav >= ddPeak) {
+        if (troughIndex >= 0) {
+            for (int i = troughIndex + 1; i < eq.size(); i++) {
+                EquityPoint e = eq.get(i);
+                if (e.getNav() != null && e.getNav() >= ddPeak) {
                     recovery = e.getTradeDate();
-                    inDd = false;
+                    break;
                 }
-                p2 = nav;
-            } else {
-                inDd = true;
             }
         }
 
         // 交易与持仓统计
         List<TradeRecord> trades = tradeMapper.selectByRunIdAndSeries(runId, "strategy");
-        int buys = 0, sells = 0, unfilled = 0;
-        double totalFee = 0, buyNotional = 0, sellNotional = 0;
+        int buys = 0, sells = 0, unfilled = 0, drawdownTrades = 0;
+        double totalFee = 0, slippage = 0, buyNotional = 0, sellNotional = 0;
         for (TradeRecord t : trades) {
             if (!"FILLED".equals(t.getStatus())) { unfilled++; continue; }
             totalFee += t.getFee() != null ? t.getFee() : 0;
+            slippage += t.getSlippageCost() != null ? t.getSlippageCost() : 0;
             double notional = t.getQuantity() * (t.getPrice() != null ? t.getPrice() : 0);
             if ("buy".equals(t.getSide())) { buys++; buyNotional += notional; } else { sells++; sellNotional += notional; }
+            String time = t.getExecutionTime();
+            if (peakDate != null && time != null && time.length() >= 10) {
+                String date = time.substring(0, 10);
+                if (date.compareTo(peakDate.toString()) >= 0 && date.compareTo(troughDate.toString()) <= 0) {
+                    drawdownTrades++;
+                }
+            }
         }
         // 持有天数统计(按持仓快照出现次数近似)
         Map<String, Integer> holdDays = new LinkedHashMap<>();
@@ -161,12 +161,13 @@ public class ReportServiceImpl implements ReportService {
         dd.put("maxDrawdown", maxDd);
         dd.put("peakDate", peakDate != null ? peakDate.toString() : "-");
         dd.put("troughDate", troughDate != null ? troughDate.toString() : "-");
-        dd.put("recoveryDate", recovery != null ? recovery.toString() : "未修复");
+        dd.put("recoveryDate", recovery != null ? recovery.toString() : troughIndex < 0 ? "-" : "未修复");
         dd.put("peakNav", ddPeak);
         dd.put("troughNav", ddTrough);
+        dd.put("filledTrades", drawdownTrades);
         res.put("drawdownWindow", dd);
         res.put("trades", Map.of("buys", buys, "sells", sells, "unfilled", unfilled,
-                "totalFee", totalFee, "buyNotional", buyNotional, "sellNotional", sellNotional));
+                "totalFee", totalFee, "slippageCost", slippage, "buyNotional", buyNotional, "sellNotional", sellNotional));
         res.put("topHoldings", topHold);
         res.put("decisions", Map.of("total", decs.size(), "defensiveTriggered", defensiveCount));
         return res;
@@ -218,7 +219,8 @@ public class ReportServiceImpl implements ReportService {
         md.append("## 五、交易、持仓与信号\n\n");
         md.append("- 成交:买入 ").append(tr.get("buys")).append(" 笔,卖出 ").append(tr.get("sells"))
           .append(" 笔,未成交尝试 ").append(tr.get("unfilled")).append(" 笔\n");
-        md.append("- 成本:总手续费 ").append(num(tr.get("totalFee"))).append(" 元;买入金额 ")
+        md.append("- 成本:总手续费 ").append(num(tr.get("totalFee"))).append(" 元,滑点影响 ")
+          .append(num(tr.get("slippageCost"))).append(" 元(已反映在成交价中);买入金额 ")
           .append(num(tr.get("buyNotional"))).append(" 元,卖出金额 ").append(num(tr.get("sellNotional"))).append(" 元\n");
         md.append("- 信号决策:共 ").append(dec.get("total")).append(" 个调仓信号日,其中防御触发 ")
           .append(dec.get("defensiveTriggered")).append(" 次\n");

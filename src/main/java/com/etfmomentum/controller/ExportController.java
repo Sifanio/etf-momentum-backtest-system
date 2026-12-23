@@ -12,6 +12,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.nio.file.Path;
+import java.nio.charset.StandardCharsets;
 
 /** 结果文件下载(config/run/metrics/equity/positions/trades/decisions 与打包 zip) */
 @RestController
@@ -26,8 +27,12 @@ public class ExportController {
     @GetMapping("/api/runs/{runId}/export/{file}")
     public ResponseEntity<Resource> exportFile(@PathVariable String runId, @PathVariable String file) {
         Path path = exportService.exportFile(runId, file);
-        return serve(path, runId + "_" + file, file.endsWith(".json")
-                ? MediaType.APPLICATION_JSON : new MediaType("text", "csv"));
+        MediaType type = switch (file) {
+            case "report.md" -> new MediaType("text", "markdown", StandardCharsets.UTF_8);
+            case "run.json", "config.json" -> MediaType.APPLICATION_JSON;
+            default -> new MediaType("text", "csv");
+        };
+        return serve(path, runId + "_" + file, type);
     }
 
     @GetMapping("/api/runs/{runId}/export-all")

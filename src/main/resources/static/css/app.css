@@ -287,6 +287,7 @@ pre.code {
 .ai-owner summary { cursor: pointer; }
 .ai-owner form { display: flex; gap: 8px; margin: 6px 0; }
 .ai-owner input { flex: 1; min-width: 0; }
+.result-report-preview { max-height: 52vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .ai-input { display: flex; gap: 8px; padding: 11px 13px; border-top: 1px solid var(--line); background: #fff; }
 
 /* AI 操作确认卡片 */

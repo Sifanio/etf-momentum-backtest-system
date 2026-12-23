@@ -305,10 +305,6 @@ const DataPage = {
       this.$root.openAi();
       this.$root.sendAi("检查所有 ETF 的行情数据质量,指出异常、缺失和覆盖不足,并给出是否可以运行回测的结论");
     },
-    aiAnalyze(q) {
-      this.$root.openAi();
-      this.$root.sendAi(q);
-    },
     async importCsv(input) {
       const file = input.files && input.files[0];
       if (!file) return;
@@ -794,11 +790,13 @@ const ResultPage = {
           </div>
         </details>
         <button v-if="run.purpose !== 'sample_check'" class="btn sm ghost" @click="rerunZero">零成本重跑</button>
-        <button class="btn sm ghost" @click="aiAnalyze('解释本次回测的表现与风险')">AI 解析</button>
-        <button class="btn sm ghost" @click="aiAnalyze('分析本次回测最大回撤发生在什么区间,原因是什么')">分析回撤</button>
-        <button class="btn sm ghost" @click="aiAnalyze('分析手续费对本次回测收益的影响')">成本影响</button>
-        <button class="btn sm ghost" @click="aiAnalyze('为本次回测生成完整研究报告')">生成报告</button>
+        <button class="btn sm ghost" :disabled="!!analysisAction" @click="analyzeResult('ai')">AI 解析</button>
+        <button class="btn sm ghost" :disabled="!!analysisAction" @click="analyzeResult('drawdown')">分析回撤</button>
+        <button class="btn sm ghost" :disabled="!!analysisAction" @click="analyzeResult('cost')">成本影响</button>
+        <button class="btn sm ghost" :disabled="!!analysisAction" @click="analyzeResult('report')">生成报告</button>
       </div>
+      <p v-if="analysisAction" class="small muted" role="status">{{ analysisAction }}正在处理…</p>
+      <p v-if="analysisError" class="small neg" role="alert">{{ analysisError }}</p>
     </div>
 
     <div class="grid c4">
@@ -903,6 +901,7 @@ const ResultPage = {
   data() {
     return { run: null, resultError: "", config: {}, costs: {}, metrics: [], trades: [], decisions: [],
       summaryPending: true, summaryError: "", request: new AbortController(),
+      analysisAction: "", analysisError: "",
       detailTabs: { trades: "交易记录", decisions: "信号决策", positions: "持仓快照", equity: "净值明细" },
       tab: "trades", tabStates: { trades: "loading" }, posDates: [], posDate: "", posRows: [], posPending: false, equityRecent: [] };
   },
@@ -959,6 +958,59 @@ const ResultPage = {
   methods: {
     badgeStatus,
     runData(path) { return api("/api/runs/" + encodeURIComponent(this.run.runId) + "/" + path, { signal: this.request.signal }); },
+    async analyzeResult(mode) {
+      if (this.analysisAction) return;
+      const root = this.$root;
+      if (mode === "ai" && (root.ai.loading || root.ai.pending)) {
+        this.analysisError = "请先等待或处理 AI 面板里的当前对话。";
+        return;
+      }
+      const id = encodeURIComponent(this.run.runId);
+      const signal = this.request.signal;
+      this.analysisError = "";
+      this.analysisAction = { ai: "AI 解析", drawdown: "回撤分析", cost: "成本分析", report: "回测报告" }[mode];
+      try {
+        if (mode === "report") {
+          const report = await api("/api/ai/reports/run/" + id, { method: "POST", signal });
+          openModal("回测研究报告",
+            '<p><a class="btn sm" download href="/api/runs/' + id + '/export/report.md">下载 Markdown 报告</a></p>'
+            + '<pre class="result-report-preview">' + esc(report.markdown) + '</pre>', 800);
+          return;
+        }
+        const data = await api("/api/ai/analysis/run/" + id, { signal });
+        if (mode === "ai") {
+          root.openAi();
+          await root.sendAi(
+            "解读本次回测的累计收益、年化收益和最大回撤，对照基准说明差异，再指出样本局限。仅使用给定的回测数据。",
+            { context: "以下是当前回测的服务端诊断结果：\n" + JSON.stringify(data), tools: false });
+          return;
+        }
+        if (mode === "drawdown") {
+          const dd = data.drawdownWindow;
+          const body = dd.maxDrawdown < 0
+            ? '<p>策略最大回撤 <strong>' + fmtPct(dd.maxDrawdown, 2) + '</strong>。</p>'
+              + '<p>峰值日 ' + esc(dd.peakDate) + '（净值 ' + fmtNum(dd.peakNav, 4)
+              + '），谷底日 ' + esc(dd.troughDate) + '（净值 ' + fmtNum(dd.troughNav, 4)
+              + '）。修复日期 ' + esc(dd.recoveryDate) + '。</p>'
+              + '<p>峰值至谷底共成交 ' + fmtQty(dd.filledTrades) + ' 笔。可结合交易记录与信号决策复核当时的调仓。</p>'
+            : '<p>本次策略净值序列未出现回撤，或没有可用于定位回撤的净值记录。</p>';
+          openModal("最大回撤分析", body, 600);
+          return;
+        }
+        const trades = data.trades;
+        const total = trades.totalFee + trades.slippageCost;
+        const impact = this.run.initialCash > 0 ? total / this.run.initialCash : null;
+        openModal("成本影响", '<p>本次策略成交 ' + fmtQty(trades.buys + trades.sells) + ' 笔。</p>'
+          + '<p>手续费 <strong>' + fmtMoney(trades.totalFee) + ' 元</strong>，滑点估算 <strong>'
+          + fmtMoney(trades.slippageCost) + ' 元</strong>，合计 ' + fmtMoney(total) + ' 元'
+          + (impact === null ? '。' : '，约占初始资金 ' + fmtPct(impact, 2) + '。') + '</p>'
+          + '<p>滑点已反映在成交价中。若要比较期末收益变化，可用同区间的零成本重跑作对照。</p>', 600);
+      } catch (e) {
+        if (!signal.aborted) this.analysisError = this.analysisAction + '失败：' + e.message;
+      } finally {
+        this.analysisAction = "";
+      }
+    },
     async loadSummary() {
       try {
         const [metrics, equity] = await Promise.all([this.runData("metrics"), this.runData("equity")]);
@@ -1464,7 +1516,7 @@ const app = Vue.createApp({
       }
     },
     /* ===== 问答(工具分级:服务端计算 → L0/L1 直接执行 → L2 需确认) ===== */
-    async sendAi(preset) {
+    async sendAi(preset, options = {}) {
       const q = (preset || this.ai.input || "").trim();
       if (!q || this.ai.loading || this.ai.pending) return;
       this.ai.input = "";
@@ -1473,12 +1525,12 @@ const app = Vue.createApp({
       this.scrollAi();
       const base = {
         question: q,
-        context: this.currentContext(),
+        context: options.context ?? this.currentContext(),
         history: this.ai.msgs.filter(m => m.plain).slice(-8).map(m => ({ role: m.role, content: m.plain }))
       };
       try {
         let res = await api("/api/ai/chat", {
-          method: "POST", body: JSON.stringify(Object.assign({ tools: this.ai.permission }, base))
+          method: "POST", body: JSON.stringify(Object.assign({ tools: options.tools ?? this.ai.permission }, base))
         });
         let guard = 0;
         while (res.pending && guard++ < 3) {
