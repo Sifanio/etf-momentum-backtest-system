@@ -29,16 +29,19 @@ public class HostedRequestFilter extends OncePerRequestFilter {
     public static final String PUBLIC_AI = "etf.publicAi";
     private static final Set<String> READ_METHODS = Set.of("GET", "HEAD");
     private static final long DAILY_WINDOW = Duration.ofDays(1).toNanos();
+    private static final Duration OWNER_WINDOW = Duration.ofMinutes(10);
+    private static final int OWNER_ATTEMPT_LIMIT = 6;
     private final byte[] ownerPassword;
     private final int dailyLimit;
     private final Deque<Long> visitorCalls = new ArrayDeque<>();
+    private final Deque<Long> ownerAttempts = new ArrayDeque<>();
 
     public HostedRequestFilter(@Value("${ETF_ACCESS_PASSWORD:}") String password,
                                @Value("${app.ai.visitor-daily-limit:30}") int dailyLimit) {
         if (dailyLimit < 1) {
             throw new IllegalArgumentException("Visitor AI limit must be positive");
         }
-        this.ownerPassword = password.length() >= 16 ? password.getBytes(StandardCharsets.UTF_8) : new byte[0];
+        this.ownerPassword = password.length() >= 8 ? password.getBytes(StandardCharsets.UTF_8) : new byte[0];
         this.dailyLimit = dailyLimit;
     }
 
@@ -69,8 +72,16 @@ public class HostedRequestFilter extends OncePerRequestFilter {
 
     private void unlockOwner(HttpServletRequest request, HttpServletResponse response) throws IOException {
         String header = request.getHeader(HttpHeaders.AUTHORIZATION);
-        if (ownerPassword.length == 0 || header == null || !header.startsWith("Bearer ")
-                || !MessageDigest.isEqual(ownerPassword, header.substring(7).getBytes(StandardCharsets.UTF_8))) {
+        if (ownerPassword.length == 0 || header == null || !header.startsWith("Bearer ")) {
+            respond(response, HttpServletResponse.SC_UNAUTHORIZED, "{\"message\":\"站长密码不正确或尚未配置。\"}");
+            return;
+        }
+        if (!allowAttempt(ownerAttempts, OWNER_ATTEMPT_LIMIT, OWNER_WINDOW.toNanos())) {
+            response.setHeader(HttpHeaders.RETRY_AFTER, Long.toString(OWNER_WINDOW.toSeconds()));
+            respond(response, 429, "{\"message\":\"站长解锁尝试次数过多，请稍后再试。\"}");
+            return;
+        }
+        if (!MessageDigest.isEqual(ownerPassword, header.substring(7).getBytes(StandardCharsets.UTF_8))) {
             respond(response, HttpServletResponse.SC_UNAUTHORIZED, "{\"message\":\"站长密码不正确或尚未配置。\"}");
             return;
         }
@@ -80,16 +91,22 @@ public class HostedRequestFilter extends OncePerRequestFilter {
         respond(response, HttpServletResponse.SC_OK, "{\"ownerUnlocked\":true}");
     }
 
-    public synchronized boolean allowVisitorCall() {
-        long now = System.nanoTime();
-        while (!visitorCalls.isEmpty() && now - visitorCalls.peekFirst() >= DAILY_WINDOW) {
-            visitorCalls.removeFirst();
+    public boolean allowVisitorCall() {
+        return allowAttempt(visitorCalls, dailyLimit, DAILY_WINDOW);
+    }
+
+    private boolean allowAttempt(Deque<Long> attempts, int limit, long window) {
+        synchronized (attempts) {
+            long now = System.nanoTime();
+            while (!attempts.isEmpty() && now - attempts.peekFirst() >= window) {
+                attempts.removeFirst();
+            }
+            if (attempts.size() >= limit) {
+                return false;
+            }
+            attempts.addLast(now);
+            return true;
         }
-        if (visitorCalls.size() >= dailyLimit) {
-            return false;
-        }
-        visitorCalls.addLast(now);
-        return true;
     }
 
     private void respond(HttpServletResponse response, int status, String body) throws IOException {
