@@ -20,4 +20,5 @@ spring:
 app:
   ai:
     api-key: ${ZHIPU_API_KEY:}
+    key-file: /etc/secrets/zhipu-key.txt
     visitor-daily-limit: ${ETF_VISITOR_AI_DAILY_LIMIT:30}

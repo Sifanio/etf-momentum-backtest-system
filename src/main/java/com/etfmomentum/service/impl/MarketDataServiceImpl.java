@@ -50,6 +50,7 @@ import java.util.TreeMap;
 public class MarketDataServiceImpl implements MarketDataService {
 
     private static final String MIXED_SOURCE = "EASTMONEY_TX";
+    private static final double PRICE_TICK_TOLERANCE = 0.00101;
     private static final ZoneId MARKET_ZONE = ZoneId.of("Asia/Shanghai");
     private static final LocalTime FINAL_BAR_AFTER = LocalTime.of(15, 30);
 
@@ -245,23 +246,42 @@ public class MarketDataServiceImpl implements MarketDataService {
         // 盘中已有当日未收盘记录时，以最近一个完整交易日核对价格。
         List<DailyBar> settled = existing.stream().filter(bar -> !bar.getTradeDate().isAfter(cutoff)).toList();
         if (settled.size() < 3) throw new BadRequestException("完整历史日线不足，无法校验腾讯行情");
-        LocalDate lastSettled = settled.get(settled.size() - 1).getTradeDate();
-        int matched = 0;
-        for (DailyBar old : settled) {
-            DailyBar incoming = candidate.get(old.getTradeDate());
-            if (incoming == null) continue;
-            if (!samePrice(old, incoming)) throw new BadRequestException("腾讯与现有前复权价格不一致，已保留原数据");
-            matched++;
-        }
-        if (matched < 3 || !candidate.containsKey(lastSettled)) {
+        DailyBar lastSettled = settled.get(settled.size() - 1);
+        DailyBar lastQuote = candidate.get(lastSettled.getTradeDate());
+        List<DailyBar> overlap = settled.subList(0, settled.size() - 1).stream()
+                .filter(bar -> candidate.containsKey(bar.getTradeDate())).toList();
+        if (overlap.size() < 3 || lastQuote == null) {
             throw new BadRequestException("腾讯与现有行情的重叠日期不足，已保留原数据");
+        }
+        DailyBar anchor = overlap.get(0);
+        double priceOffset = anchor.getOpen() - candidate.get(anchor.getTradeDate()).getOpen();
+        // Cash-distribution adjustments can put the same bars on different additive price bases.
+        // Require at least twenty matching sessions before using a nonzero offset.
+        boolean rebased = Math.abs(priceOffset) >= 1e-6;
+        double tolerance = rebased ? PRICE_TICK_TOLERANCE : 1e-6;
+        if ((rebased && overlap.size() < 20)
+                || overlap.stream().anyMatch(old -> !samePrice(old,
+                        candidate.get(old.getTradeDate()), priceOffset, tolerance))) {
+            throw new BadRequestException("腾讯与现有前复权价格不一致，已保留原数据");
+        }
+        boolean completePartialDay = !samePrice(lastSettled, lastQuote, priceOffset, tolerance);
+        if (completePartialDay && !extendsPartialDay(lastSettled, lastQuote, priceOffset, tolerance)) {
+            throw new BadRequestException("腾讯与现有末日前复权价格不一致，已保留原数据");
         }
 
         LocalDate latest = existing.get(existing.size() - 1).getTradeDate();
-        List<DailyBar> added = new ArrayList<>(candidate.tailMap(latest, false).values());
+        List<DailyBar> added = candidate.tailMap(latest, false).values().stream()
+                .map(bar -> alignPrice(bar, priceOffset)).toList();
+        if (completePartialDay) {
+            DailyBar finalized = alignPrice(lastQuote, priceOffset);
+            finalized.setId(lastSettled.getId());
+            barMapper.update(finalized);
+        }
         if (!added.isEmpty()) {
             barMapper.insertBatch(added);
             latest = added.get(added.size() - 1).getTradeDate();
+        }
+        if (completePartialDay || !added.isEmpty()) {
             etf.setSource(MIXED_SOURCE);
             etf.setLatestDate(latest);
             etf.setBarCount((int) barMapper.countByCode(code));
@@ -269,9 +289,10 @@ public class MarketDataServiceImpl implements MarketDataService {
             writeCsvFile(code);
         }
         return Map.of("ok", true, "code", code, "provider", "TENCENT", "added", added.size(),
-                "updated", 0, "skipped", 0, "latestDate", latest.toString(), "total", existing.size() + added.size(),
-                "message", added.isEmpty() ? code + " 已核对腾讯备用行情，暂无新的已收盘日线"
-                        : String.format("%s 通过腾讯备用源补入 %d 条日线（截至 %s）", code, added.size(), latest));
+                "updated", completePartialDay ? 1 : 0, "skipped", 0, "latestDate", latest.toString(),
+                "total", existing.size() + added.size(),
+                "message", String.format("%s 通过腾讯备用源补入 %d 条日线，补全 %d 条收盘记录（截至 %s）",
+                        code, added.size(), completePartialDay ? 1 : 0, latest));
     }
 
     private double positiveNumber(JsonNode row, int index) {
@@ -280,9 +301,26 @@ public class MarketDataServiceImpl implements MarketDataService {
         return value;
     }
 
-    private boolean samePrice(DailyBar a, DailyBar b) {
-        return Math.abs(a.getOpen() - b.getOpen()) < 1e-6 && Math.abs(a.getClose() - b.getClose()) < 1e-6
-                && Math.abs(a.getHigh() - b.getHigh()) < 1e-6 && Math.abs(a.getLow() - b.getLow()) < 1e-6;
+    private boolean samePrice(DailyBar old, DailyBar quote, double offset, double tolerance) {
+        return Math.abs(old.getOpen() - quote.getOpen() - offset) <= tolerance
+                && Math.abs(old.getClose() - quote.getClose() - offset) <= tolerance
+                && Math.abs(old.getHigh() - quote.getHigh() - offset) <= tolerance
+                && Math.abs(old.getLow() - quote.getLow() - offset) <= tolerance;
+    }
+
+    private boolean extendsPartialDay(DailyBar old, DailyBar quote, double offset, double tolerance) {
+        return Math.abs(old.getOpen() - quote.getOpen() - offset) <= tolerance
+                && quote.getHigh() + offset + tolerance >= old.getHigh()
+                && quote.getLow() + offset - tolerance <= old.getLow()
+                && quote.getVolume() > old.getVolume() && quote.getAmount() > old.getAmount();
+    }
+
+    private DailyBar alignPrice(DailyBar bar, double offset) {
+        if (bar.getLow() + offset <= 0) {
+            throw new BadRequestException("备用行情复权后价格无效，已保留原数据");
+        }
+        return new DailyBar(bar.getCode(), bar.getTradeDate(), bar.getOpen() + offset, bar.getHigh() + offset,
+                bar.getLow() + offset, bar.getClose() + offset, bar.getVolume(), bar.getAmount());
     }
 
     /** 更新候选池全部 ETF(逐只容错) */
