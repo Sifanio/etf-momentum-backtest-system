@@ -1,200 +1,170 @@
-/* SVG 折线图:按容器实际宽度绘制;支持虚线序列、键盘与触屏查值、容器尺寸变化时重绘 */
+/* 轻量 SVG 折线图:无外部依赖,支持悬停十字线与数值提示 */
 "use strict";
 
 /**
- * renderLineChart(container, {
- *   series: [{ name, color, points: [{ label, value }], dash: true }],
- *   height: 340,             // 画布高度(px)
- *   yFmt: v => String(v),    // Y 轴与提示中的数值格式
- *   xLabel: s => String(s),  // X 轴短刻度;提示中始终显示完整 label
- *   legend: true,            // 是否绘制图例(页面自绘图例时传 false)
- *   base: 1                  // 水平参考线;多序列默认为 1,传 null 不画
- * })
+ * opts = {
+ *   series: [{name, color, points: [{label, value}]}],  // 每个序列按标签排序
+ *   height: 320, yFmt: fn(v)->string
+ * }
  */
 function renderLineChart(container, opts) {
-  const series = (opts.series || []).filter(s => s && s.points && s.points.length);
-  if (!series.length) {
-    container.innerHTML = '<div class="empty">暂无绘图数据</div>';
+  if (!container) return;
+  const source = opts.series || [];
+  const labels = [...new Set(source.flatMap(s => s.points.map(p => p.label)))];
+  if (source.length > 1) labels.sort();
+  const series = source.map(s => {
+    const values = new Map(s.points.map(p => [p.label, p.value]));
+    return { ...s, points: labels.map(label => ({ label, value: values.get(label) })) };
+  });
+  if (!series.length || !series[0].points || series[0].points.length === 0) {
+    container.innerHTML = '<div class="callout warn" style="margin:0">暂无绘图数据</div>';
     return;
   }
-  const state = { opts, series, idx: -1, w: 0 };
-  container.__chart = state;
-  if (!container.__chartRO) {
-    if (typeof ResizeObserver !== "undefined") {
-      container.__chartRO = new ResizeObserver(() => {
-        if (container.__chartRaf) return;
-        container.__chartRaf = requestAnimationFrame(() => {
-          container.__chartRaf = 0;
-          const st = container.__chart;
-          if (st && Math.floor(container.clientWidth) !== st.w) draw(container, st);
-        });
-      });
-      container.__chartRO.observe(container);
-    }
-  }
-  draw(container, state);
-}
-
-function isVal(v) { return v !== null && v !== undefined && isFinite(v); }
-
-function draw(container, st) {
-  const opts = st.opts, series = st.series;
-  const W = Math.max(Math.floor(container.clientWidth || 0), 160);
-  const H = opts.height || 300;
+  const W = Math.max(container.clientWidth || 860, 260);
+  const H = Math.min(opts.height || 320, Math.max(210, W * .68));
+  const pad = { l: 54, r: 35, t: 14, b: 30 };
   const n = series[0].points.length;
-  const pad = W < 480 ? { l: 42, r: 10, t: 12, b: 26 } : { l: 52, r: 16, t: 14, b: 28 };
-  const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
-  st.w = W;
 
-  let minY = Infinity, maxY = -Infinity;
+  let minY = Infinity, maxY = -Infinity, hasVal = false;
   for (const s of series) {
     for (const p of s.points) {
-      if (!isVal(p.value)) continue;
-      if (p.value < minY) minY = p.value;
-      if (p.value > maxY) maxY = p.value;
+      if (p.value !== null && p.value !== undefined && isFinite(p.value)) {
+        hasVal = true;
+        if (p.value < minY) minY = p.value;
+        if (p.value > maxY) maxY = p.value;
+      }
     }
   }
-  if (!isFinite(minY)) {
-    container.innerHTML = '<div class="empty">暂无绘图数据</div>';
+  if (!hasVal) {
+    container.innerHTML = '<div class="callout warn" style="margin:0">暂无绘图数据</div>';
     return;
   }
   if (maxY - minY < 1e-12) { maxY += 0.005; minY -= 0.005; }
   const span = maxY - minY;
-  minY -= span * 0.06;
-  maxY += span * 0.06;
+  minY -= span * 0.05; maxY += span * 0.05;
 
-  const x = i => pad.l + pw * (n === 1 ? 0.5 : i / (n - 1));
-  const y = v => pad.t + ph * (1 - (v - minY) / (maxY - minY));
+  const x = i => pad.l + (W - pad.l - pad.r) * (n === 1 ? .5 : i / (n - 1));
+  const y = v => pad.t + (H - pad.t - pad.b) * (1 - (v - minY) / (maxY - minY));
   const yFmt = opts.yFmt || (v => v.toFixed(3));
-  const xLabel = opts.xLabel || (s => s);
-  const GRID = "rgb(20 42 64 / 9%)", TEXT = "#516579";
 
-  let svg = '<svg class="chart-svg" viewBox="0 0 ' + W + " " + H + '" width="100%" height="' + H
-    + '" tabindex="0" role="img" aria-label="折线图,可用左右方向键查看每日数值">';
-  // 横向细网格 + Y 轴刻度
-  for (let t = 0; t <= 5; t++) {
-    const v = minY + (maxY - minY) * t / 5;
-    const yy = y(v).toFixed(1);
-    svg += '<line x1="' + pad.l + '" y1="' + yy + '" x2="' + (W - pad.r) + '" y2="' + yy + '" stroke="' + GRID + '"/>';
-    svg += '<text x="' + (pad.l - 8) + '" y="' + (y(v) + 4).toFixed(1) + '" text-anchor="end" font-size="11.5" fill="' + TEXT + '">'
+  let svg = '<svg viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="' + esc(series.map(s => s.name).join('、')) + '">';
+  // 网格与Y轴刻度
+  const ticks = 5;
+  for (let t = 0; t <= ticks; t++) {
+    const v = minY + (maxY - minY) * (t / ticks);
+    const yy = y(v);
+    svg += '<line x1="' + pad.l + '" y1="' + yy.toFixed(1) + '" x2="' + (W - pad.r) + '" y2="' + yy.toFixed(1)
+      + '" stroke="#e4ece8" stroke-width="1"/>';
+    svg += '<text x="' + (pad.l - 8) + '" y="' + (yy + 4).toFixed(1) + '" text-anchor="end" font-size="10.5" fill="#526778">'
       + esc(yFmt(v)) + "</text>";
   }
-  // X 轴短刻度:数量随宽度变化,空间不足时自动减少
-  const count = Math.max(2, Math.min(8, Math.floor(pw / 84)));
-  const ticks = [];
-  for (let t = 0; t < count; t++) {
-    const i = Math.round(t * (n - 1) / (count - 1));
-    if (ticks.indexOf(i) < 0) ticks.push(i);
+  // X轴刻度(约8个)
+  const xStep = Math.max(1, Math.ceil((n - 1) / Math.max(2, Math.floor((W - pad.l - pad.r) / 86))));
+  for (let i = 0; i < n; i += xStep) {
+    svg += '<text x="' + x(i).toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle" font-size="10.5" fill="#526778">'
+      + esc(String(series[0].points[i].label)) + "</text>";
   }
-  ticks.forEach((i, k) => {
-    const first = k === 0, last = k === ticks.length - 1;
-    const anchor = n > 1 && first ? "start" : (n > 1 && last ? "end" : "middle");
-    const tx = n > 1 && first ? pad.l : (n > 1 && last ? W - pad.r : x(i));
-    svg += '<text x="' + tx.toFixed(1) + '" y="' + (H - 7) + '" text-anchor="' + anchor
-      + '" font-size="11.5" fill="' + TEXT + '">' + esc(xLabel(series[0].points[i].label)) + "</text>";
-  });
-  // 水平参考线
-  const base = opts.base === undefined ? (series.length > 1 ? 1 : null) : opts.base;
-  if (base !== null && base > minY && base < maxY) {
-    const by = y(base).toFixed(1);
-    svg += '<line x1="' + pad.l + '" y1="' + by + '" x2="' + (W - pad.r) + '" y2="' + by
-      + '" stroke="rgb(20 42 64 / 24%)" stroke-dasharray="5 5"/>';
+  // 基准线 y=0 或首值
+  const base = series.length > 1 ? 1 : series[0].points[0].value;
+  if (base > minY && base < maxY) {
+    svg += '<line x1="' + pad.l + '" y1="' + y(base).toFixed(1) + '" x2="' + (W - pad.r) + '" y2="' + y(base).toFixed(1)
+      + '" stroke="#c8d6d0" stroke-width="1" stroke-dasharray="4 4"/>';
   }
-  // 数据线:实线与虚线区分,不只依赖颜色
-  series.forEach((s, si) => {
-    let d = "", started = false;
-    s.points.forEach((p, i) => {
-      if (!isVal(p.value)) { started = false; return; }
-      d += (started ? " L " : " M ") + x(i).toFixed(2) + " " + y(p.value).toFixed(2);
+  // 折线
+  svg += '<g class="chart-series">';
+  for (const s of series) {
+    let d = "";
+    let started = false;
+    for (let i = 0; i < s.points.length; i++) {
+      const v = s.points[i].value;
+      if (v === null || v === undefined || !isFinite(v)) { started = false; continue; }
+      d += (started ? " L " : " M ") + x(i).toFixed(2) + " " + y(v).toFixed(2);
       started = true;
-    });
-    svg += '<path d="' + d + '" fill="none" stroke="' + s.color + '" stroke-width="' + (si === 0 ? 2.2 : 1.8)
-      + '" stroke-linejoin="round" stroke-linecap="round"' + (s.dash ? ' stroke-dasharray="7 5"' : "") + "/>";
-  });
-  // 十字线与数据点
-  svg += '<g class="xh" visibility="hidden"><line y1="' + pad.t + '" y2="' + (pad.t + ph) + '" stroke="rgb(20 42 64 / 45%)"/>';
-  series.forEach(s => { svg += '<circle r="3.5" fill="#fff" stroke="' + s.color + '" stroke-width="2"/>'; });
-  svg += "</g></svg>";
-
-  let legend = "";
-  if (opts.legend !== false) {
-    legend = '<div class="chart-legend">' + series.map(s =>
-      '<span class="item"><span class="swatch' + (s.dash ? " dashed" : "") + '" style="color:' + s.color + '"></span>'
-      + esc(s.name) + "</span>").join("") + "</div>";
+    }
+    svg += '<path d="' + d + '" fill="none" stroke="' + s.color + '" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>';
+    for (let i = 0; i < s.points.length; i++) {
+      const v = s.points[i].value;
+      if (v == null || !isFinite(v) || s.points[i - 1]?.value != null || s.points[i + 1]?.value != null) continue;
+      svg += '<circle cx="' + x(i) + '" cy="' + y(v) + '" r="3" fill="' + s.color + '"/>';
+    }
   }
+  svg += '</g>';
+  // 悬停竖线(默认隐藏)
+  svg += '<line class="chart-crosshair" x1="0" y1="' + pad.t + '" x2="0" y2="' + (H - pad.b)
+    + '" stroke="#8aa39b" stroke-width="1" stroke-dasharray="3 3" visibility="hidden"/>';
+  svg += '<g class="chart-markers" visibility="hidden">';
+  for (const s of series) svg += '<circle r="4" fill="' + s.color + '" stroke="white" stroke-width="1.5"/>';
+  svg += '</g>';
+  svg += "</svg>";
+
+  let legend = '<div class="chart-legend">';
+  for (const s of series) {
+    legend += '<span class="item"><span class="swatch" style="background:' + s.color + '"></span>'
+      + esc(s.name) + "</span>";
+  }
+  legend += "</div>";
+
   container.innerHTML = '<div class="chart-box">' + legend
-    + '<div class="chart-area" style="position:relative">' + svg + '<div class="chart-tip"></div></div></div>';
+    + '<div class="chart-plot">' + svg + '<div class="chart-tip"></div></div></div>';
 
+  // 悬停交互
   const svgEl = container.querySelector("svg");
+  const hoverLine = container.querySelector(".chart-crosshair");
+  const markerGroup = container.querySelector(".chart-markers");
+  const markers = markerGroup.children;
   const tip = container.querySelector(".chart-tip");
-  const area = container.querySelector(".chart-area");
-  const xh = container.querySelector(".xh");
-  const line = xh.querySelector("line");
-  const dots = xh.querySelectorAll("circle");
-
-  function hide() {
-    xh.setAttribute("visibility", "hidden");
+  let frame = 0;
+  let pointer;
+  let lastIndex = -1;
+  let tipWidth = 0;
+  const hidePoint = () => {
+    cancelAnimationFrame(frame);
+    frame = 0;
+    lastIndex = -1;
+    hoverLine.setAttribute("visibility", "hidden");
+    markerGroup.setAttribute("visibility", "hidden");
     tip.style.display = "none";
-    st.idx = -1;
-  }
-  function show(idx) {
-    idx = Math.max(0, Math.min(n - 1, idx));
-    st.idx = idx;
-    const scale = (svgEl.getBoundingClientRect().width || W) / W;
-    const cx = x(idx);
-    line.setAttribute("x1", cx);
-    line.setAttribute("x2", cx);
-    let rows = "", spoken = [];
-    series.forEach((s, i) => {
-      const v = s.points[idx].value, ok = isVal(v);
-      if (ok) {
-        dots[i].setAttribute("cx", cx);
-        dots[i].setAttribute("cy", y(v));
-        dots[i].setAttribute("visibility", "visible");
-      } else {
-        dots[i].setAttribute("visibility", "hidden");
-      }
-      rows += '<div><span class="swatch' + (s.dash ? " dashed" : "") + '" style="color:' + s.color + '"></span>'
-        + esc(s.name) + (ok ? ":" + yFmt(v) : ":NA") + "</div>";
-      spoken.push(s.name + " " + (ok ? yFmt(v) : "NA"));
-    });
-    xh.setAttribute("visibility", "visible");
-    const label = String(series[0].points[idx].label);
-    tip.innerHTML = "<b>" + esc(label) + "</b>" + rows;
-    tip.style.display = "block";
-    // 提示尽量留在画板内
-    const aw = area.clientWidth || W, tw = tip.offsetWidth;
-    let left = cx * scale + 14;
-    if (left + tw > aw - 4) left = cx * scale - tw - 14;
-    tip.style.left = Math.max(4, left) + "px";
-    tip.style.top = pad.t + "px";
-    svgEl.setAttribute("aria-label", label + "," + spoken.join(","));
-  }
-  function idxAt(clientX) {
+  };
+  const showPoint = () => {
+    frame = 0;
     const rect = svgEl.getBoundingClientRect();
-    const px = (clientX - rect.left) * (W / (rect.width || W));
-    return Math.round((px - pad.l) / (pw / Math.max(n - 1, 1)));
-  }
-
-  svgEl.addEventListener("mousemove", ev => show(idxAt(ev.clientX)));
-  svgEl.addEventListener("mouseleave", () => { if (document.activeElement !== svgEl) hide(); });
-  svgEl.addEventListener("focus", () => show(st.idx >= 0 ? st.idx : n - 1));
-  svgEl.addEventListener("blur", hide);
-  svgEl.addEventListener("keydown", ev => {
-    let i = st.idx >= 0 ? st.idx : n - 1;
-    if (ev.key === "ArrowLeft") i--;
-    else if (ev.key === "ArrowRight") i++;
-    else if (ev.key === "Home") i = 0;
-    else if (ev.key === "End") i = n - 1;
-    else return;
-    ev.preventDefault();
-    show(i);
-  });
-  svgEl.addEventListener("pointerdown", ev => {
-    if (ev.pointerType === "touch") show(idxAt(ev.clientX));
-  });
-
-  if (st.idx >= 0) show(st.idx);   // 尺寸变化重绘时保留当前位置
+    const pointerX = pointer.clientX - rect.left;
+    const px = pointerX * (W / rect.width);
+    if (px < pad.l - 4 || px > W - pad.r + 4) { hidePoint(); return; }
+    let idx = Math.round((px - pad.l) / ((W - pad.l - pad.r) / Math.max(n - 1, 1)));
+    idx = Math.max(0, Math.min(n - 1, idx));
+    if (idx !== lastIndex) {
+      lastIndex = idx;
+      const xv = x(idx);
+      hoverLine.setAttribute("x1", xv);
+      hoverLine.setAttribute("x2", xv);
+      hoverLine.setAttribute("visibility", "visible");
+      const rows = series.map((s, i) => {
+        const v = s.points[idx].value;
+        const hasValue = v != null && isFinite(v);
+        markers[i].style.display = hasValue ? "" : "none";
+        markers[i].setAttribute("cx", xv);
+        if (hasValue) markers[i].setAttribute("cy", y(v));
+        return '<div><span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:'
+          + s.color + ';margin-right:5px"></span>' + esc(s.name) + " " + (hasValue ? yFmt(v) : "—") + "</div>";
+      });
+      markerGroup.setAttribute("visibility", "visible");
+      tip.innerHTML = "<b>" + esc(String(labels[idx])) + "</b>" + rows.join("");
+      tip.style.display = "block";
+      tipWidth = tip.offsetWidth;
+    }
+    const left = pointerX + 12 + tipWidth <= rect.width ? pointerX + 12 : pointerX - tipWidth - 12;
+    const tx = Math.max(0, Math.min(left, rect.width - tipWidth));
+    const ty = Math.max(4, pointer.clientY - rect.top - 30);
+    tip.style.transform = `translate(${tx}px, ${ty}px)`;
+  };
+  const trackPointer = ev => {
+    pointer = ev;
+    if (!frame) frame = requestAnimationFrame(showPoint);
+  };
+  svgEl.addEventListener("pointermove", trackPointer);
+  svgEl.addEventListener("pointerdown", trackPointer);
+  svgEl.addEventListener("pointerleave", hidePoint);
 }
 
 function esc(s) {

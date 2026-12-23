@@ -3,97 +3,115 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ETF 动量轮动 · 因子策略回测系统</title>
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='22' fill='%230f766e'/><path d='M25 65 L45 42 L58 52 L78 28' stroke='%235eead4' stroke-width='9' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
+<title>ETF 动量轮动</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='22' fill='%23122822'/><path d='M25 65 L45 42 L58 52 L78 28' stroke='%23c9f47d' stroke-width='9' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
 <link rel="stylesheet" href="css/app.css">
 </head>
 <body>
 <div id="app" v-cloak>
   <div class="layout">
     <aside class="sidebar">
-      <a class="brand" href="#/overview" title="ETF 动量轮动">
-        <span class="brand-mark"><v-icon name="trend" :size="20"></v-icon></span>
+      <a class="brand" href="#/overview" aria-label="ETF 动量轮动首页">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
         <span class="t1">ETF 动量轮动</span>
       </a>
       <nav class="nav" aria-label="主导航">
         <a v-for="item in navItems" :key="item.name" class="nav-item" :href="'#/' + item.name"
-           :class="{ active: route.name === item.name }" :aria-current="route.name === item.name ? 'page' : null">
-          <v-icon :name="item.icon" :size="18"></v-icon><span class="txt">{{ item.label }}</span>
+           :class="{ active: (route.name === 'result' ? 'history' : route.name) === item.name }"
+           :aria-current="route.name === item.name ? 'page' : null" :aria-label="item.label" :title="item.label">
+          <i class="ico" aria-hidden="true">{{ item.icon }}</i><span class="txt">{{ item.label }}</span>
         </a>
       </nav>
     </aside>
 
     <main class="main">
-      <div class="topbar">
-        <button class="nav-toggle" type="button" :aria-expanded="navOpen ? 'true' : 'false'"
-                aria-label="展开导航" @click="navOpen = !navOpen">
-          <v-icon name="menu" :size="20"></v-icon>
-        </button>
+      <header class="topbar">
         <h1>{{ currentTitle }}</h1>
-        <div id="topbar-extra" class="topbar-extra"></div>
+        <a v-if="route.name === 'result'" class="text-link" href="#/history">返回运行历史 <span aria-hidden="true">↗</span></a>
+      </header>
+      <div class="view-content" :key="viewKey">
+        <component :is="currentView" ref="view"></component>
       </div>
-      <nav v-if="navOpen" class="sheet-nav" aria-label="导航">
-        <a v-for="item in navItems" :key="item.name" :href="'#/' + item.name"
-           :class="{ active: route.name === item.name }" @click="navOpen = false">
-          <v-icon :name="item.icon" :size="18"></v-icon>{{ item.label }}</a>
-      </nav>
-
-      <component v-if="ready" :is="currentView" :key="viewKey" ref="view"></component>
     </main>
   </div>
 
   <!-- 全局弹窗 -->
-  <div class="modal-mask" v-if="modal.open" @click.self="closeModal">
-    <div class="modal" role="dialog" aria-modal="true" aria-label="详情" tabindex="-1" ref="modalCard"
-         :style="modal.width ? { maxWidth: modal.width + 'px' } : {}">
-      <button class="modal-x" type="button" aria-label="关闭" @click="closeModal"><v-icon name="close" :size="16"></v-icon></button>
-      <h3 v-html="modal.title"></h3>
+  <div class="modal-mask" v-if="modal.open" @click.self="modal.open = false">
+    <div class="modal" :style="modal.width ? { maxWidth: modal.width + 'px' } : {}">
+      <button class="close-x" aria-label="关闭弹窗"
+              @click="modal.open = false">✕</button>
+      <h3 style="margin-top:0" v-html="modal.title"></h3>
       <div v-html="modal.body"></div>
     </div>
   </div>
 
-  <div id="toasts"></div>
+  <div id="toasts" role="status" aria-live="polite"></div>
 
-  <!-- AI 研究助手 -->
-  <button class="ai-fab" v-if="!ai.open" type="button" title="AI 研究助手" aria-label="打开 AI 研究助手" @click="openAi">
-    <v-icon name="spark" :size="26"></v-icon>
+  <button class="ai-fab" type="button" v-if="!ai.open" ref="aiLauncher" @click="openAi" aria-expanded="false">
+    <span class="ai-glyph"><ai-robot-icon></ai-robot-icon></span><span>AI 助手</span>
   </button>
-  <section class="ai-panel" v-if="ai.open" ref="aiPanel" :style="panelStyle" aria-label="AI 研究助手">
-    <div class="ai-head" title="按住拖动面板" @mousedown="aiDragStart">
-      <div class="avatar"><v-icon name="spark" :size="17"></v-icon></div>
-      <div class="t"><b>AI 研究助手</b><span>{{ aiState }}</span></div>
-      <button type="button" title="新建对话" @click="newAiChat"><v-icon name="trash" :size="15"></v-icon></button>
-      <button type="button" :title="ai.permission ? '允许操作页面,点击改为仅分析' : '仅分析,点击允许操作页面'"
-              :aria-pressed="ai.permission ? 'true' : 'false'" @click="ai.permission = !ai.permission">
-        <v-icon :name="ai.permission ? 'unlock' : 'lock'" :size="15"></v-icon>
-      </button>
-      <button type="button" title="收起" @click="ai.open = false"><v-icon name="close" :size="15"></v-icon></button>
-    </div>
-    <details v-if="ai.publicAi && !ai.ownerUnlocked" class="ai-owner">
-      <summary>站长解锁</summary>
-      <form @submit.prevent="unlockAiOwner">
-        <input type="password" name="password" aria-label="站长密码" placeholder="站长密码"
-               autocomplete="current-password" required>
-        <button type="submit" :disabled="ai.unlocking">解锁</button>
-      </form>
-      <small v-if="ai.ownerError" role="alert">{{ ai.ownerError }}</small>
-    </details>
-    <div class="ai-msgs" ref="aiMsgs" aria-live="polite">
-      <div v-for="(m, i) in ai.msgs" :key="i" class="msg" :class="m.role" v-html="m.html"></div>
-      <div v-if="ai.loading" class="msg ai"><span class="typing"><i></i><i></i><i></i></span></div>
-    </div>
-    <div class="ai-quick" v-if="suggestions.length && !ai.pending && !ai.msgs.length">
-      <button v-for="s in suggestions" :key="s" type="button" @click="sendAi(s)">{{ s }}</button>
-    </div>
-    <div class="ai-input">
-      <textarea v-model="ai.input" rows="1" placeholder="输入问题" aria-label="向 AI 提问"
-                @keydown.enter.exact.prevent="sendAi()"></textarea>
-      <button class="ai-send" type="button" aria-label="发送" :disabled="ai.loading || ai.pending" @click="sendAi()">
-        <v-icon name="send" :size="18"></v-icon>
-      </button>
-    </div>
-  </section>
+  <Transition name="assistant-panel">
+    <section class="ai-panel" v-if="ai.open" ref="aiPanel" :style="panelStyle" tabindex="-1"
+             aria-labelledby="ai-panel-title" @keydown.esc.stop="closeAi">
+      <header class="ai-head" @pointerdown="aiDragStart">
+        <div class="avatar ai-glyph"><ai-robot-icon></ai-robot-icon></div>
+        <div class="t">
+          <b id="ai-panel-title">AI 研究助手</b>
+          <span class="ai-status" :class="{ offline: !ai.configured }" role="status">{{ aiStatus }}</span>
+        </div>
+        <div class="ai-tools">
+          <button type="button" title="新建对话" aria-label="新建对话" @click="newAiChat">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+          <button type="button" title="切换操作权限" aria-label="允许 AI 操作" :aria-pressed="ai.permission" @click="ai.permission = !ai.permission">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="11" width="12" height="9" rx="2"/><path :d="ai.permission ? 'M9 11V7a3 3 0 0 1 6 0' : 'M9 11V7a3 3 0 0 1 6 0v4'"/></svg>
+          </button>
+          <button type="button" title="收起" aria-label="收起 AI 助手" @click="closeAi">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h12"/></svg>
+          </button>
+        </div>
+      </header>
+      <details v-if="ai.publicAi && !ai.ownerUnlocked" class="ai-owner">
+        <summary>站长解锁</summary>
+        <form @submit.prevent="unlockAiOwner">
+          <input type="password" name="password" aria-label="站长密码" placeholder="站长密码"
+                 autocomplete="current-password" required>
+          <button type="submit" :disabled="ai.unlocking">解锁</button>
+        </form>
+        <small v-if="ai.ownerError" role="alert">{{ ai.ownerError }}</small>
+      </details>
+      <div class="ai-msgs" ref="aiMsgs">
+        <div v-if="!ai.msgs.length" class="ai-welcome">
+          <span class="ai-glyph"><ai-robot-icon></ai-robot-icon></span>
+          <strong>想研究什么？</strong>
+          <div class="ai-quick" v-if="suggestions.length && !ai.pending">
+            <button type="button" v-for="s in suggestions" :key="s" @click="sendAi(s)">{{ s }}<span aria-hidden="true">↗</span></button>
+          </div>
+        </div>
+        <div class="ai-log" role="log" aria-label="对话记录">
+          <div v-for="(m, i) in ai.msgs" :key="i" class="msg" :class="m.role" v-html="m.html"></div>
+        </div>
+        <div v-if="ai.loading" class="msg ai ai-thinking" role="status"><span class="typing" aria-hidden="true"><i></i><i></i><i></i></span>正在分析</div>
+      </div>
+      <div class="ai-input">
+        <textarea v-model="ai.input" aria-label="发送给研究助手的消息" placeholder="输入问题…" @keydown.enter.exact="onAiEnter"></textarea>
+        <button type="button" class="ai-send" title="发送" aria-label="发送" @click="sendAi()" :disabled="ai.loading || !ai.input.trim()">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>
+        </button>
+      </div>
+    </section>
+  </Transition>
 </div>
+
+<template id="ai-robot-icon">
+  <svg class="ai-robot" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
+    <path d="M16 9V6.2M5 15.5v5m22-5v5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+    <circle cx="16" cy="4.8" r="2" fill="currentColor"/>
+    <rect x="7" y="9" width="18" height="17" rx="5.5" fill="currentColor"/>
+    <g fill="#e3ffb7"><circle cx="12.5" cy="16.5" r="1.55"/><circle cx="19.5" cy="16.5" r="1.55"/></g>
+    <path d="M13.5 21h5" fill="none" stroke="#e3ffb7" stroke-width="1.5" stroke-linecap="round"/>
+  </svg>
+</template>
 
 <script src="vendor/vue.global.prod.js"></script>
 <script src="js/chart.js"></script>

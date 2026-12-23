@@ -2,3 +2,5 @@
 !pom.xml
 !src/
 !src/**
+!deployment/
+!deployment/report-seed.mv.db

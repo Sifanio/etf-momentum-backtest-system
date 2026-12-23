@@ -14,6 +14,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -29,11 +31,15 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
 import java.time.LocalDate;
+import java.time.LocalTime;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 
 /**
  * 行情数据服务:内置东方财富 K 线接口下载(日频、前复权 fqt=1),
@@ -43,10 +49,15 @@ import java.util.Map;
 @Service
 public class MarketDataServiceImpl implements MarketDataService {
 
+    private static final String MIXED_SOURCE = "EASTMONEY_TX";
+    private static final ZoneId MARKET_ZONE = ZoneId.of("Asia/Shanghai");
+    private static final LocalTime FINAL_BAR_AFTER = LocalTime.of(15, 30);
+
     private final EtfInfoMapper etfMapper;
     private final DailyBarMapper barMapper;
     private final ObjectMapper om;
     private final HttpClient http;
+    private final TransactionTemplate transaction;
 
     @Value("${app.data-dir:./data}")
     private String dataDir;
@@ -54,10 +65,12 @@ public class MarketDataServiceImpl implements MarketDataService {
     @Value("${app.fetch.read-timeout-ms:60000}")
     private long readTimeoutMs;
 
-    public MarketDataServiceImpl(EtfInfoMapper etfMapper, DailyBarMapper barMapper, ObjectMapper om) {
+    public MarketDataServiceImpl(EtfInfoMapper etfMapper, DailyBarMapper barMapper, ObjectMapper om,
+                                 PlatformTransactionManager transactionManager) {
         this.etfMapper = etfMapper;
         this.barMapper = barMapper;
         this.om = om;
+        this.transaction = new TransactionTemplate(transactionManager);
         this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
     }
 
@@ -72,10 +85,29 @@ public class MarketDataServiceImpl implements MarketDataService {
         if ("DEMO".equals(etf.getSource())) {
             throw new BadRequestException("虚构教学资产不支持联网更新");
         }
+        return refreshQuote(etf, false);
+    }
+
+    private Map<String, Object> refreshQuote(EtfInfo etf, boolean useBackup) {
+        if (useBackup && canUseBackup(etf)) return refreshTencent(etf);
+        try {
+            return refreshEastmoney(etf);
+        } catch (QuoteConnectionException e) {
+            if (!canUseBackup(etf)) throw e;
+            return refreshTencent(etf);
+        }
+    }
+
+    private boolean canUseBackup(EtfInfo etf) {
+        return "EASTMONEY".equals(etf.getSource()) || MIXED_SOURCE.equals(etf.getSource());
+    }
+
+    private Map<String, Object> refreshEastmoney(EtfInfo etf) {
+        String code = etf.getCode();
         String url = "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=" + etf.getSecid()
                 + "&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57&klt=101&fqt=1&beg=0&end=20500101";
 
-        String body = httpGetWithRetry(url, 3);
+        String body = httpGetWithRetry(url, 2, "东方财富");
         JsonNode data;
         try {
             JsonNode root = om.readTree(body);
@@ -153,7 +185,8 @@ public class MarketDataServiceImpl implements MarketDataService {
             barMapper.update(b);
         }
 
-        etf.setSource("EASTMONEY");
+        if (!MIXED_SOURCE.equals(etf.getSource()) || updates.size() == existing.size()) etf.setSource("EASTMONEY");
+        if (etf.getLatestDate() != null && etf.getLatestDate().isAfter(latest)) latest = etf.getLatestDate();
         etf.setLatestDate(latest);
         etf.setBarCount((int) barMapper.countByCode(code));
         etfMapper.updateInfo(etf);
@@ -162,6 +195,7 @@ public class MarketDataServiceImpl implements MarketDataService {
 
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("ok", true);
+        res.put("provider", "EASTMONEY");
         res.put("code", code);
         res.put("added", added);
         res.put("updated", updated);
@@ -173,16 +207,98 @@ public class MarketDataServiceImpl implements MarketDataService {
         return res;
     }
 
+    private Map<String, Object> refreshTencent(EtfInfo etf) {
+        String code = etf.getCode();
+        List<DailyBar> existing = barMapper.selectByCodeOrderByDateAsc(code);
+        if (existing.size() < 3) {
+            throw new BadRequestException("东方财富连接失败，现有日线不足以校验备用行情，可通过 CSV 导入完整历史");
+        }
+        String symbol = ("SH".equals(etf.getMarket()) ? "sh" : "sz") + code;
+        String url = "https://web.ifzq.gtimg.cn/appstock/app/newfqkline/get?param=" + symbol + ",day,,,120,qfq";
+        TreeMap<LocalDate, DailyBar> candidate = new TreeMap<>();
+        ZonedDateTime now = ZonedDateTime.now(MARKET_ZONE);
+        LocalDate cutoff = now.toLocalTime().isBefore(FINAL_BAR_AFTER) ? now.toLocalDate().minusDays(1) : now.toLocalDate();
+        try {
+            JsonNode root = om.readTree(httpGetWithRetry(url, 2, "腾讯"));
+            JsonNode rows = root.path("data").path(symbol).path("qfqday");
+            if (root.path("code").asInt(-1) != 0 || !rows.isArray()) {
+                throw new BadRequestException("腾讯未返回前复权日线，已保留原数据");
+            }
+            for (JsonNode row : rows) {
+                LocalDate date = LocalDate.parse(row.path(0).asText());
+                if (date.isAfter(cutoff)) continue;
+                double open = positiveNumber(row, 1);
+                double close = positiveNumber(row, 2);
+                double high = positiveNumber(row, 3);
+                double low = positiveNumber(row, 4);
+                double volume = positiveNumber(row, 5);
+                double amount = positiveNumber(row, 8) * 10_000; // 腾讯此接口成交额为万元
+                if (!Double.isFinite(amount) || high < Math.max(open, close) || low > Math.min(open, close)
+                        || candidate.putIfAbsent(date, new DailyBar(code, date, open, high, low, close, volume, amount)) != null) {
+                    throw new IllegalArgumentException("invalid bar");
+                }
+            }
+        } catch (IOException | IllegalArgumentException | java.time.format.DateTimeParseException e) {
+            throw new BadRequestException("腾讯日线格式异常，已保留原数据");
+        }
+
+        // 盘中已有当日未收盘记录时，以最近一个完整交易日核对价格。
+        List<DailyBar> settled = existing.stream().filter(bar -> !bar.getTradeDate().isAfter(cutoff)).toList();
+        if (settled.size() < 3) throw new BadRequestException("完整历史日线不足，无法校验腾讯行情");
+        LocalDate lastSettled = settled.get(settled.size() - 1).getTradeDate();
+        int matched = 0;
+        for (DailyBar old : settled) {
+            DailyBar incoming = candidate.get(old.getTradeDate());
+            if (incoming == null) continue;
+            if (!samePrice(old, incoming)) throw new BadRequestException("腾讯与现有前复权价格不一致，已保留原数据");
+            matched++;
+        }
+        if (matched < 3 || !candidate.containsKey(lastSettled)) {
+            throw new BadRequestException("腾讯与现有行情的重叠日期不足，已保留原数据");
+        }
+
+        LocalDate latest = existing.get(existing.size() - 1).getTradeDate();
+        List<DailyBar> added = new ArrayList<>(candidate.tailMap(latest, false).values());
+        if (!added.isEmpty()) {
+            barMapper.insertBatch(added);
+            latest = added.get(added.size() - 1).getTradeDate();
+            etf.setSource(MIXED_SOURCE);
+            etf.setLatestDate(latest);
+            etf.setBarCount((int) barMapper.countByCode(code));
+            etfMapper.updateInfo(etf);
+            writeCsvFile(code);
+        }
+        return Map.of("ok", true, "code", code, "provider", "TENCENT", "added", added.size(),
+                "updated", 0, "skipped", 0, "latestDate", latest.toString(), "total", existing.size() + added.size(),
+                "message", added.isEmpty() ? code + " 已核对腾讯备用行情，暂无新的已收盘日线"
+                        : String.format("%s 通过腾讯备用源补入 %d 条日线（截至 %s）", code, added.size(), latest));
+    }
+
+    private double positiveNumber(JsonNode row, int index) {
+        double value = row.path(index).asDouble(Double.NaN);
+        if (!Double.isFinite(value) || value <= 0) throw new IllegalArgumentException("invalid number");
+        return value;
+    }
+
+    private boolean samePrice(DailyBar a, DailyBar b) {
+        return Math.abs(a.getOpen() - b.getOpen()) < 1e-6 && Math.abs(a.getClose() - b.getClose()) < 1e-6
+                && Math.abs(a.getHigh() - b.getHigh()) < 1e-6 && Math.abs(a.getLow() - b.getLow()) < 1e-6;
+    }
+
     /** 更新候选池全部 ETF(逐只容错) */
     @Override
     public List<Map<String, Object>> refreshAll() {
         List<Map<String, Object>> results = new ArrayList<>();
+        boolean useBackup = false;
         for (EtfInfo etf : etfMapper.selectEnabled()) {
             if ("DEMO".equals(etf.getSource())) {
                 continue;
             }
             try {
-                results.add(refresh(etf.getCode()));
+                boolean fallback = useBackup;
+                Map<String, Object> result = transaction.execute(status -> refreshQuote(etf, fallback));
+                results.add(result);
+                useBackup |= "TENCENT".equals(result.get("provider"));
             } catch (RuntimeException e) {
                 Map<String, Object> fail = new LinkedHashMap<>();
                 fail.put("ok", false);
@@ -361,33 +477,41 @@ public class MarketDataServiceImpl implements MarketDataService {
         return String.valueOf(v);
     }
 
-    private String httpGetWithRetry(String url, int attempts) {
+    private String httpGetWithRetry(String url, int attempts, String provider) {
         RuntimeException last = null;
         for (int i = 0; i < attempts; i++) {
             try {
                 HttpRequest req = HttpRequest.newBuilder(URI.create(url))
                         .timeout(Duration.ofMillis(readTimeoutMs))
                         .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-                        .header("Referer", "https://quote.eastmoney.com/")
+                        .header("Referer", "腾讯".equals(provider) ? "https://gu.qq.com/" : "https://quote.eastmoney.com/")
                         .GET()
                         .build();
                 HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
                 if (resp.statusCode() == 200) {
                     return resp.body();
                 }
-                last = new BadRequestException("行情接口 HTTP " + resp.statusCode());
+                int status = resp.statusCode();
+                if (status == 429 || status >= 500) last = new QuoteConnectionException(provider + "行情接口 HTTP " + status);
+                else throw new BadRequestException(provider + "行情接口 HTTP " + status);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new BadRequestException("请求被中断");
             } catch (IOException e) {
-                last = new BadRequestException("网络请求失败:" + e.getMessage());
+                last = new QuoteConnectionException(provider + "行情连接失败：" + e.getMessage());
             }
+            if (i + 1 == attempts) break;
             try {
                 Thread.sleep(800);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+                throw new BadRequestException("请求被中断");
             }
         }
         throw last != null ? last : new BadRequestException("网络请求失败");
+    }
+
+    private static class QuoteConnectionException extends BadRequestException {
+        QuoteConnectionException(String message) { super(message); }
     }
 }

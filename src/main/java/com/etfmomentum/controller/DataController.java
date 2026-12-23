@@ -77,7 +77,9 @@ public class DataController {
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("ok", ok > 0);
         res.put("results", results);
-        res.put("message", String.format("更新完成:成功 %d / %d 只", ok, results.size()));
+        int total = results.size();
+        res.put("message", total == 0 ? "暂无可更新的 ETF" : ok == 0 ? "行情更新失败（0 / " + total + " 只）"
+                : ok == total ? "行情检查完成（" + total + " 只）" : "部分更新失败（成功 " + ok + " / " + total + " 只）");
         return res;
     }
 
