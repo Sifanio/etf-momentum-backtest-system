@@ -979,10 +979,24 @@ const ResultPage = {
         }
         const data = await api("/api/ai/analysis/run/" + id, { signal });
         if (mode === "ai") {
+          const summary = metrics => ({
+            累计收益: fmtPct(metrics.total_return, 2),
+            年化收益: fmtPct(metrics.annual_return, 2),
+            最大回撤: fmtPct(metrics.max_drawdown, 2)
+          });
+          const evidence = {
+            评价区间: data.period,
+            对照基准: data.benchmark,
+            策略: summary(data.strategyMetrics),
+            基准: summary(data.benchmarkMetrics),
+            回撤峰值日期: data.drawdownWindow.peakDate,
+            回撤谷底日期: data.drawdownWindow.troughDate,
+            回撤修复日期: data.drawdownWindow.recoveryDate
+          };
           root.openAi();
           await root.sendAi(
-            "解读本次回测的累计收益、年化收益和最大回撤，对照基准说明差异，再指出样本局限。仅使用给定的回测数据。",
-            { context: "以下是当前回测的服务端诊断结果：\n" + JSON.stringify(data), tools: false });
+            "用给定的数据比较策略与基准的收益和回撤，简要说明历史样本的局限。只引用所给指标，不估算交易成本，不推断表现差异的原因。",
+            { context: "当前回测已由程序计算的指标（NA 表示缺失）：\n" + JSON.stringify(evidence), tools: false });
           return;
         }
         if (mode === "drawdown") {
